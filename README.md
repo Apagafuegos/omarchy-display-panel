@@ -28,6 +28,15 @@ If needed, place it in the right section of the bar:
 omarchy plugin enable display.panel --section right
 ```
 
+## Remove
+
+```bash
+omarchy plugin remove display.panel
+```
+
+This removes the plugin from the bar and deletes its local copy. Your display
+configuration in `~/.config/hypr/monitors.lua` is left untouched.
+
 ## Requirements
 
 - Omarchy 4 or newer

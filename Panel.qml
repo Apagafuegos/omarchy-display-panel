@@ -333,15 +333,18 @@ Panel {
     if (enabled && root.enabledDisplayCount <= 1) return
 
     if (enabled) {
-      actionProc.command = ["hyprctl", "eval", 'hl.monitor({ output = "' + name + '", disabled = true })']
+      actionProc.command = ["hyprctl", "eval",
+        'hl.monitor({ output = ' + root.luaQuote(name) + ', disabled = true })']
     } else {
       actionProc.command = ["hyprctl", "eval",
-        'hl.monitor({ output = "' + name + '", mode = "preferred", position = "auto", scale = "auto" })']
+        'hl.monitor({ output = ' + root.luaQuote(name) + ', mode = "preferred", position = "auto", scale = "auto" })']
     }
     if (!actionProc.running) actionProc.running = true
   }
 
   function setScale(scale) {
+    // Scale values are user presets, but only ever hand the CLI a plain number.
+    if (!/^[0-9]+(\.[0-9]+)?$/.test(String(scale))) return
     actionProc.command = ["bash", "-c", "omarchy-hyprland-monitor-scaling " + scale]
     if (!actionProc.running) actionProc.running = true
   }
@@ -352,8 +355,19 @@ Panel {
     var d = focusedDetails
     if (!d || !d.name || !modeToken) return
     actionProc.command = ["hyprctl", "eval",
-      'hl.monitor({ output = "' + d.name + '", mode = "' + modeToken + '", position = "' + d.x + "x" + d.y + '", scale = ' + Number(d.scale) + ' })']
+      'hl.monitor({ output = ' + root.luaQuote(d.name) + ', mode = ' + root.luaQuote(modeToken) + ', position = ' + root.luaQuote(d.x + "x" + d.y) + ', scale = ' + Number(d.scale) + ' })']
     if (!actionProc.running) actionProc.running = true
+  }
+
+  // Wrap a value in a safe Lua string literal. Monitor names and mode strings
+  // come from hyprctl (EDID/driver metadata), so backslashes and quotes must be
+  // escaped before the value is interpolated into `hyprctl eval` Lua source.
+  function luaQuote(value) {
+    return '"' + String(value)
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\n/g, "\\n")
+      .replace(/\r/g, "\\r") + '"'
   }
 
   function logicalWidth(display) {
@@ -447,8 +461,9 @@ Panel {
   function placeDisplay(display, x, y, threshold) {
     if (!display || !display.name) return
     var position = snappedPosition(display, x, y, threshold)
+    var mode = display.width + "x" + display.height + "@" + Number(display.refreshRate).toFixed(2) + "Hz"
     actionProc.command = ["hyprctl", "eval",
-      'hl.monitor({ output = "' + display.name + '", mode = "' + display.width + "x" + display.height + "@" + Number(display.refreshRate).toFixed(2) + 'Hz", position = "' + position.x + "x" + position.y + '", scale = ' + Number(display.scale) + ' })']
+      'hl.monitor({ output = ' + root.luaQuote(display.name) + ', mode = ' + root.luaQuote(mode) + ', position = ' + root.luaQuote(position.x + "x" + position.y) + ', scale = ' + Number(display.scale) + ' })']
     if (!actionProc.running) actionProc.running = true
   }
 
@@ -921,6 +936,7 @@ Panel {
               Text {
                 id: scaleMonitor
                 text: root.focusedMonitor
+                textFormat: Text.PlainText
                 // Only worth naming when more than one display is in play.
                 visible: root.focusedMonitor !== "" && root.enabledDisplayCount > 1
                 color: Qt.darker(root.bar.foreground, 1.4)
@@ -985,6 +1001,7 @@ Panel {
               Text {
                 id: hzMonitor
                 text: root.focusedMonitor
+                textFormat: Text.PlainText
                 visible: root.focusedMonitor !== "" && root.enabledDisplayCount > 1
                 color: Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
@@ -1141,6 +1158,7 @@ Panel {
                     Text {
                       width: parent.width
                       text: modelData.name
+                      textFormat: Text.PlainText
                       color: Qt.darker(root.bar.foreground, 1.25)
                       font.family: root.bar.fontFamily
                       font.pixelSize: Style.font.caption
@@ -1244,6 +1262,7 @@ Panel {
     required property int hzIndex
 
     text: hzEntry.label + "Hz"
+    textFormat: Text.PlainText
     fontSize: Style.font.caption
     foreground: root.bar.foreground
     fontFamily: root.bar.fontFamily
@@ -1301,6 +1320,7 @@ Panel {
 
       Text {
         text: monitorRow.display.name + (monitorRow.display.focused ? " · focused" : "")
+        textFormat: Text.PlainText
         color: root.bar.foreground
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.body
