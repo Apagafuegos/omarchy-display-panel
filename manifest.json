@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "display.panel",
+  "name": "My Display",
+  "version": "1.0.0",
+  "author": "Apagafuegos",
+  "description": "Brightness, text size, scale, refresh rate, arrangement, and display toggles",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "My Display",
+    "description": "Brightness, text size, scale, refresh rate, arrangement, and display toggles",
+    "category": "System",
+    "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.monitor"
+  }
+}
