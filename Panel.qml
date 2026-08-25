@@ -1262,7 +1262,6 @@ Panel {
     required property int hzIndex
 
     text: hzEntry.label + "Hz"
-    textFormat: Text.PlainText
     fontSize: Style.font.caption
     foreground: root.bar.foreground
     fontFamily: root.bar.fontFamily
