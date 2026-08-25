@@ -38,14 +38,32 @@ Panel {
     }
     return result
   }
-  readonly property var focusedDetails: {
+  // The display the per-monitor controls (scale, refresh rate) target. Chosen
+  // from the DISPLAY pill row; defaults to whichever monitor is focused so the
+  // panel can be opened on any screen and still configure another one.
+  property string targetMonitor: ""
+  readonly property var targetDetails: {
     for (var i = 0; i < displayDetails.length; i++) {
       var d = displayDetails[i]
-      if (d && d.name === focusedMonitor) return d
+      if (d && d.name === targetMonitor) return d
     }
     return null
   }
-  readonly property var hzValues: Model.availableHz(focusedDetails)
+  readonly property var hzValues: Model.availableHz(targetDetails)
+
+  // Arrangement edits are staged here (monitor name -> {x, y}) and only pushed
+  // to Hyprland when Apply is pressed.
+  property var pendingLayout: ({})
+  property bool arrangementDirty: false
+
+  // Per-monitor settings persisted across sessions. Restored on startup and
+  // whenever a display appears, mirroring how scale/font are remembered.
+  readonly property string homeDir: Quickshell.env("HOME")
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || homeDir + "/.local/state") + "/omarchy"
+  readonly property string stateFile: stateDir + "/display-panel.json"
+  property var savedSettings: ({})
+  property bool stateLoaded: false
+  property var appliedMonitors: ({})
 
   // Carry sub-notch touchpad deltas between wheel events.
   property real wheelAccumulator: 0
@@ -63,11 +81,8 @@ Panel {
   // signal so keyboard cursor and pointer share one highlight.
   readonly property var scalePresets: ["1", "1.25", "1.6", "2", "3", "4"]
   readonly property var scaleValues: {
-    for (var i = 0; i < displays.length; i++) {
-      var display = displays[i]
-      if (display && display.focused)
-        return Model.availableScales(scalePresets, display.width, display.height)
-    }
+    if (targetDetails)
+      return Model.availableScales(scalePresets, targetDetails.width, targetDetails.height)
     return scalePresets
   }
   property string focusSection: "scale"
@@ -96,6 +111,7 @@ Panel {
     var list = []
     if (brightnessAvailable) list.push("brightness")
     list.push("textsize")
+    if (displays.length > 1) list.push("display")
     list.push("scale")
     list.push("refresh")
     if (displays.length > 1) list.push("monitors")
@@ -105,6 +121,7 @@ Panel {
   function sectionCount(section) {
     if (section === "brightness") return 0  // only the slider sentinel at -1
     if (section === "textsize") return 0    // slider sentinel at -1, like brightness
+    if (section === "display") return displays.length
     if (section === "scale") return scaleValues.length
     if (section === "refresh") return hzValues.length
     if (section === "monitors") return displays.length
@@ -114,8 +131,8 @@ Panel {
   function sectionIsSingleRow(section) {
     // brightness and text size are lone sliders; scale/refresh/arrange presets
     // sit horizontally.
-    return section === "brightness" || section === "textsize" || section === "scale"
-        || section === "refresh"
+    return section === "brightness" || section === "textsize" || section === "display"
+        || section === "scale" || section === "refresh"
   }
 
   function sectionFirstIndex(section) {
@@ -158,7 +175,8 @@ Panel {
   // brightness slider.
   function moveCursorH(delta) {
     var count = 0
-    if (focusSection === "scale") count = scaleValues.length
+    if (focusSection === "display") count = displays.length
+    else if (focusSection === "scale") count = scaleValues.length
     else if (focusSection === "refresh") count = hzValues.length
     else return
     var next = selectedIndex + delta
@@ -174,6 +192,11 @@ Panel {
   }
 
   function activateCursor() {
+    if (focusSection === "display" && selectedIndex >= 0 && selectedIndex < displays.length) {
+      var display = displays[selectedIndex]
+      if (display && display.name) root.targetMonitor = display.name
+      return
+    }
     if (focusSection === "scale" && selectedIndex >= 0 && selectedIndex < scaleValues.length) {
       setScale(scaleValues[selectedIndex])
       return
@@ -298,20 +321,12 @@ Panel {
   }
 
   function activeScaleIndex() {
-    for (var i = 0; i < displays.length; i++) {
-      var display = displays[i]
-      if (display && display.focused)
-        return Model.matchingScaleIndex(scaleValues, monitorScale, display.width, display.height)
-    }
-    return -1
+    if (!targetDetails) return -1
+    return Model.matchingScaleIndex(scaleValues, targetDetails.scale, targetDetails.width, targetDetails.height)
   }
 
   function effectiveScale(scale) {
-    for (var i = 0; i < displays.length; i++) {
-      var display = displays[i]
-      if (display && display.focused)
-        return Model.cleanScale(scale, display.width, display.height)
-    }
+    if (targetDetails) return Model.cleanScale(scale, targetDetails.width, targetDetails.height)
     return normalizeScale(scale)
   }
 
@@ -342,21 +357,38 @@ Panel {
     if (!actionProc.running) actionProc.running = true
   }
 
-  function setScale(scale) {
-    // Scale values are user presets, but only ever hand the CLI a plain number.
-    if (!/^[0-9]+(\.[0-9]+)?$/.test(String(scale))) return
-    actionProc.command = ["bash", "-c", "omarchy-hyprland-monitor-scaling " + scale]
+  function buildMode(d) {
+    return d.width + "x" + d.height + "@" + Number(d.refreshRate).toFixed(2) + "Hz"
+  }
+
+  // Apply one monitor rule through the compositor, escaping every value.
+  function applyMonitorRule(name, mode, position, scale) {
+    actionProc.command = ["hyprctl", "eval",
+      'hl.monitor({ output = ' + root.luaQuote(name) + ', mode = ' + root.luaQuote(mode) + ', position = ' + root.luaQuote(position) + ', scale = ' + Number(scale) + ' })']
     if (!actionProc.running) actionProc.running = true
   }
 
-  // Switch the focused monitor's mode (e.g. "1920x1080@144.00Hz") while
+  function setScale(scale) {
+    // Scale values are user presets, but only ever apply a plain number.
+    if (!/^[0-9]+(\.[0-9]+)?$/.test(String(scale))) return
+    var d = targetDetails
+    if (!d || !d.name) return
+    var cleaned = Model.cleanScale(scale, d.width, d.height)
+    if (!cleaned) return
+    var mode = buildMode(d)
+    applyMonitorRule(d.name, mode, d.x + "x" + d.y, cleaned)
+    savedSettings[d.name] = { mode: mode, x: Number(d.x), y: Number(d.y), scale: Number(cleaned) }
+    saveState()
+  }
+
+  // Switch the target monitor's mode (e.g. "1920x1080@144.00Hz") while
   // keeping its current position and scale.
   function setRefresh(modeToken) {
-    var d = focusedDetails
+    var d = targetDetails
     if (!d || !d.name || !modeToken) return
-    actionProc.command = ["hyprctl", "eval",
-      'hl.monitor({ output = ' + root.luaQuote(d.name) + ', mode = ' + root.luaQuote(modeToken) + ', position = ' + root.luaQuote(d.x + "x" + d.y) + ', scale = ' + Number(d.scale) + ' })']
-    if (!actionProc.running) actionProc.running = true
+    applyMonitorRule(d.name, modeToken, d.x + "x" + d.y, Number(d.scale))
+    savedSettings[d.name] = { mode: modeToken, x: Number(d.x), y: Number(d.y), scale: Number(d.scale) }
+    saveState()
   }
 
   // Wrap a value in a safe Lua string literal. Monitor names and mode strings
@@ -378,102 +410,184 @@ Panel {
     return Math.round(Number(display.height) / Number(display.scale))
   }
 
-  function snappedPosition(display, x, y, threshold) {
-    var bestDistance = Infinity
-    var bestSide = ""
-    var other = null
+  // Positions shown in the arrangement map: staged edits win, otherwise the
+  // live Hyprland position.
+  function layoutX(display) {
+    var p = pendingLayout[display.name]
+    return p ? Number(p.x) : Number(display.x)
+  }
+
+  function layoutY(display) {
+    var p = pendingLayout[display.name]
+    return p ? Number(p.y) : Number(display.y)
+  }
+
+  function mapToMapX(logicalX) {
+    return arrangementMap.padding + (logicalX - arrangementMap.bounds.minX) * arrangementMap.mapScale
+  }
+
+  function mapToMapY(logicalY) {
+    return arrangementMap.padding + (logicalY - arrangementMap.bounds.minY) * arrangementMap.mapScale
+  }
+
+  // Reposition every map card from the current logical layout. Used after the
+  // layout changes so cards that were dragged (breaking their x/y bindings)
+  // still land on their staged or live position.
+  function syncMapCards() {
+    for (var i = 0; i < mapRepeater.count; i++) {
+      var card = mapRepeater.itemAt(i)
+      if (!card) continue
+      card.x = root.mapToMapX(root.layoutX(card.modelData))
+      card.y = root.mapToMapY(root.layoutY(card.modelData))
+    }
+  }
+
+  // Snap a dropped display flush against the nearest edge of another display,
+  // aligning the cross-axis so the two always share a continuous boundary for
+  // the pointer. Overlap is pushed out to the nearest non-overlapping side.
+  function clampedPosition(display, x, y) {
     var width = logicalWidth(display)
     var height = logicalHeight(display)
-
+    var best = null
     for (var i = 0; i < arrangedDisplays.length; i++) {
-      var candidate = arrangedDisplays[i]
-      if (!candidate || candidate.name === display.name) continue
-      var candidateWidth = logicalWidth(candidate)
-      var candidateHeight = logicalHeight(candidate)
-      var distances = [
-        { side: "left", value: Math.abs(x + width - Number(candidate.x)) },
-        { side: "right", value: Math.abs(x - (Number(candidate.x) + candidateWidth)) },
-        { side: "above", value: Math.abs(y + height - Number(candidate.y)) },
-        { side: "below", value: Math.abs(y - (Number(candidate.y) + candidateHeight)) }
+      var other = arrangedDisplays[i]
+      if (!other || other.name === display.name) continue
+      var ox = layoutX(other)
+      var oy = layoutY(other)
+      var ow = logicalWidth(other)
+      var oh = logicalHeight(other)
+      var candidates = [
+        { x: ox - width, y: oy, d: Math.abs(x - (ox - width)) + Math.abs(y - oy) },
+        { x: ox + ow, y: oy, d: Math.abs(x - (ox + ow)) + Math.abs(y - oy) },
+        { x: ox, y: oy - height, d: Math.abs(x - ox) + Math.abs(y - (oy - height)) },
+        { x: ox, y: oy + oh, d: Math.abs(x - ox) + Math.abs(y - (oy + oh)) }
       ]
-      for (var j = 0; j < distances.length; j++) {
-        if (distances[j].value < bestDistance) {
-          bestDistance = distances[j].value
-          bestSide = distances[j].side
-          other = candidate
-        }
+      for (var j = 0; j < candidates.length; j++) {
+        if (!best || candidates[j].d < best.d) best = candidates[j]
       }
     }
+    var px = best ? best.x : x
+    var py = best ? best.y : y
 
-    if (other && bestDistance <= threshold) {
-      var otherWidth = logicalWidth(other)
-      var otherHeight = logicalHeight(other)
-      if (bestSide === "left") {
-        x = Number(other.x) - width
-        if (Math.abs(y - Number(other.y)) <= threshold) y = Number(other.y)
-      } else if (bestSide === "right") {
-        x = Number(other.x) + otherWidth
-        if (Math.abs(y - Number(other.y)) <= threshold) y = Number(other.y)
-      } else if (bestSide === "above") {
-        y = Number(other.y) - height
-        if (Math.abs(x - Number(other.x)) <= threshold) x = Number(other.x)
-      } else if (bestSide === "below") {
-        y = Number(other.y) + otherHeight
-        if (Math.abs(x - Number(other.x)) <= threshold) x = Number(other.x)
-      }
-    }
-
-    // Resolve any overlap along the shortest path. Edges may touch, but display
-    // areas never intersect.
+    // Safety net for multi-monitor overlaps after clamping.
     for (var pass = 0; pass < arrangedDisplays.length; pass++) {
       var moved = false
       for (var k = 0; k < arrangedDisplays.length; k++) {
         var blocker = arrangedDisplays[k]
         if (!blocker || blocker.name === display.name) continue
-        var blockerX = Number(blocker.x)
-        var blockerY = Number(blocker.y)
-        var blockerWidth = logicalWidth(blocker)
-        var blockerHeight = logicalHeight(blocker)
-        if (x >= blockerX + blockerWidth || x + width <= blockerX
-            || y >= blockerY + blockerHeight || y + height <= blockerY) continue
-
+        var bx = layoutX(blocker)
+        var by = layoutY(blocker)
+        var bw = logicalWidth(blocker)
+        var bh = logicalHeight(blocker)
+        if (px >= bx + bw || px + width <= bx || py >= by + bh || py + height <= by) continue
         var exits = [
-          { side: "left", value: x + width - blockerX },
-          { side: "right", value: blockerX + blockerWidth - x },
-          { side: "above", value: y + height - blockerY },
-          { side: "below", value: blockerY + blockerHeight - y }
+          { x: bx - width, y: by, d: (px + width - bx) + Math.abs(py - by) },
+          { x: bx + bw, y: by, d: (bx + bw - px) + Math.abs(py - by) },
+          { x: bx, y: by - height, d: (py + height - by) + Math.abs(px - bx) },
+          { x: bx, y: by + bh, d: (by + bh - py) + Math.abs(px - bx) }
         ]
         var nearest = exits[0]
-        for (var exitIndex = 1; exitIndex < exits.length; exitIndex++) {
-          if (exits[exitIndex].value < nearest.value) nearest = exits[exitIndex]
-        }
-        if (nearest.side === "left") x = blockerX - width
-        else if (nearest.side === "right") x = blockerX + blockerWidth
-        else if (nearest.side === "above") y = blockerY - height
-        else y = blockerY + blockerHeight
+        for (var m = 1; m < exits.length; m++) if (exits[m].d < nearest.d) nearest = exits[m]
+        px = nearest.x
+        py = nearest.y
         moved = true
       }
       if (!moved) break
     }
-    return { x: Math.round(x), y: Math.round(y) }
+    return { x: Math.round(px), y: Math.round(py) }
   }
 
-  function placeDisplay(display, x, y, threshold) {
+  // Record a staged (unapplied) position for the dragged display.
+  function stageArrangement(display, x, y) {
     if (!display || !display.name) return
-    var position = snappedPosition(display, x, y, threshold)
-    var mode = display.width + "x" + display.height + "@" + Number(display.refreshRate).toFixed(2) + "Hz"
-    actionProc.command = ["hyprctl", "eval",
-      'hl.monitor({ output = ' + root.luaQuote(display.name) + ', mode = ' + root.luaQuote(mode) + ', position = ' + root.luaQuote(position.x + "x" + position.y) + ', scale = ' + Number(display.scale) + ' })']
-    if (!actionProc.running) actionProc.running = true
+    var pos = clampedPosition(display, x, y)
+    var next = {}
+    for (var name in pendingLayout) next[name] = pendingLayout[name]
+    next[display.name] = { x: pos.x, y: pos.y }
+    pendingLayout = next
+    arrangementDirty = true
+  }
+
+  // Commit the staged arrangement to Hyprland in one eval and remember it.
+  function applyArrangement() {
+    var rules = []
+    for (var name in pendingLayout) {
+      var d = null
+      for (var i = 0; i < arrangedDisplays.length; i++) {
+        if (arrangedDisplays[i] && arrangedDisplays[i].name === name) { d = arrangedDisplays[i]; break }
+      }
+      if (!d) continue
+      var p = pendingLayout[name]
+      var mode = buildMode(d)
+      rules.push('hl.monitor({ output = ' + root.luaQuote(name) + ', mode = ' + root.luaQuote(mode)
+        + ', position = ' + root.luaQuote(p.x + "x" + p.y) + ', scale = ' + Number(d.scale) + ' })')
+      savedSettings[name] = { mode: mode, x: Number(p.x), y: Number(p.y), scale: Number(d.scale) }
+    }
+    if (rules.length) {
+      actionProc.command = ["hyprctl", "eval", rules.join("; ")]
+      if (!actionProc.running) actionProc.running = true
+    }
+    pendingLayout = {}
+    arrangementDirty = false
+    saveState()
+    syncMapCards()
+  }
+
+  function cancelArrangement() {
+    pendingLayout = {}
+    arrangementDirty = false
+    syncMapCards()
   }
 
   function activeHzIndex() {
+    var d = targetDetails
+    if (d) return Model.matchingHzIndex(hzValues, d.refreshRate)
+    return -1
+  }
+
+  function detailsFor(name) {
+    for (var i = 0; i < displayDetails.length; i++) {
+      if (displayDetails[i] && displayDetails[i].name === name) return displayDetails[i]
+    }
+    return null
+  }
+
+  function syncTargetMonitor() {
+    if (!targetMonitor || !detailsFor(targetMonitor)) {
+      targetMonitor = focusedMonitor || (displayDetails.length ? displayDetails[0].name : "")
+    }
+  }
+
+  // ---- Persistence ----
+  function loadState() {
+    if (!stateReadProc.running) stateReadProc.running = true
+  }
+
+  // Apply remembered settings to any display present in this session, once per
+  // display, so boot-time and hotplug both restore the layout.
+  function applySavedState() {
+    if (!stateLoaded || arrangementDirty) return
     for (var i = 0; i < displayDetails.length; i++) {
       var d = displayDetails[i]
-      if (d && d.name === focusedMonitor)
-        return Model.matchingHzIndex(hzValues, d.refreshRate)
+      if (!d || d.disabled || Number(d.width) <= 0) continue
+      if (appliedMonitors[d.name]) continue
+      appliedMonitors[d.name] = true
+      var saved = savedSettings[d.name]
+      if (!saved) continue
+      var currentMode = buildMode(d)
+      if (saved.mode === currentMode
+          && Math.abs(Number(saved.x) - Number(d.x)) < 1
+          && Math.abs(Number(saved.y) - Number(d.y)) < 1
+          && Math.abs(Number(saved.scale) - Number(d.scale)) < 0.01) continue
+      applyMonitorRule(d.name, saved.mode, saved.x + "x" + saved.y, saved.scale)
     }
-    return -1
+  }
+
+  function saveState() {
+    var json = JSON.stringify({ monitors: savedSettings })
+    stateWriteProc.command = ["bash", "-c",
+      "mkdir -p \"" + stateDir + "\" && cat > \"" + stateFile + "\" <<'EOF'\n" + json + "\nEOF"]
+    if (!stateWriteProc.running) stateWriteProc.running = true
   }
 
   // ---- Text size (shell base font + GTK text-scaling, via one CLI) ----
@@ -516,7 +630,10 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  Component.onCompleted: refresh()
+  Component.onCompleted: {
+    refresh()
+    loadState()
+  }
 
   // KeyboardPanel primes focus at open-time, so SUPER-bound IPC summons land
   // with j/k ready to navigate. Keep a default landing point, but don't paint
@@ -582,8 +699,34 @@ Panel {
         } catch (e) {
           root.displayDetails = []
         }
+        root.syncTargetMonitor()
+        root.applySavedState()
+        root.syncMapCards()
       }
     }
+  }
+
+  Process {
+    id: stateReadProc
+    command: ["bash", "-c", "cat \"" + root.stateFile + "\" 2>/dev/null || echo '{}'"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var parsed = JSON.parse(String(text || "{}"))
+          root.savedSettings = parsed && parsed.monitors ? parsed.monitors : {}
+        } catch (e) {
+          root.savedSettings = {}
+        }
+        root.stateLoaded = true
+        root.applySavedState()
+      }
+    }
+  }
+
+  Process {
+    id: stateWriteProc
+    stdout: StdioCollector { waitForEnd: true }
   }
 
   Timer {
@@ -909,6 +1052,56 @@ Panel {
             }
           }
 
+          // ---------- Target display ----------
+          PanelSeparator {
+            visible: root.displays.length > 1
+            foreground: root.bar.foreground
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(10)
+            visible: root.displays.length > 1
+
+            Item {
+              width: parent.width
+              implicitHeight: targetHeader.implicitHeight
+
+              PanelSectionHeader {
+                id: targetHeader
+                text: "DISPLAY"
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            Grid {
+              id: targetRow
+              width: parent.width
+              columns: root.displays.length
+              spacing: Style.spacing.xs
+
+              readonly property real cellWidth: root.displays.length > 0
+                ? (width - spacing * (columns - 1)) / columns
+                : 0
+
+              Repeater {
+                model: root.displays
+
+                DisplayPill {
+                  required property var modelData
+                  required property int index
+
+                  displayName: modelData.name
+                  displayIndex: index
+                  width: targetRow.cellWidth
+                }
+              }
+            }
+          }
+
           // ---------- Scale ----------
           PanelSeparator {
             foreground: root.bar.foreground
@@ -932,13 +1125,13 @@ Panel {
               }
 
               // Name the monitor SCALE targets, since it only applies to the
-              // focused one.
+              // selected one.
               Text {
                 id: scaleMonitor
-                text: root.focusedMonitor
+                text: root.targetMonitor
                 textFormat: Text.PlainText
                 // Only worth naming when more than one display is in play.
-                visible: root.focusedMonitor !== "" && root.enabledDisplayCount > 1
+                visible: root.targetMonitor !== "" && root.enabledDisplayCount > 1
                 color: Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
@@ -1000,9 +1193,9 @@ Panel {
 
               Text {
                 id: hzMonitor
-                text: root.focusedMonitor
+                text: root.targetMonitor
                 textFormat: Text.PlainText
-                visible: root.focusedMonitor !== "" && root.enabledDisplayCount > 1
+                visible: root.targetMonitor !== "" && root.enabledDisplayCount > 1
                 color: Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
@@ -1097,10 +1290,12 @@ Panel {
                   var d = root.arrangedDisplays[i]
                   var w = root.logicalWidth(d)
                   var h = root.logicalHeight(d)
-                  minX = Math.min(minX, Number(d.x))
-                  minY = Math.min(minY, Number(d.y))
-                  maxX = Math.max(maxX, Number(d.x) + w)
-                  maxY = Math.max(maxY, Number(d.y) + h)
+                  var dx = root.layoutX(d)
+                  var dy = root.layoutY(d)
+                  minX = Math.min(minX, dx)
+                  minY = Math.min(minY, dy)
+                  maxX = Math.max(maxX, dx + w)
+                  maxY = Math.max(maxY, dy + h)
                   maxWidth = Math.max(maxWidth, w)
                   maxHeight = Math.max(maxHeight, h)
                 }
@@ -1117,21 +1312,22 @@ Panel {
                 (height - padding * 2) / bounds.height))
 
               Repeater {
+                id: mapRepeater
                 model: root.arrangedDisplays
 
                 Rectangle {
                   id: displayCard
                   required property var modelData
                   required property int index
-                  readonly property real mappedX: arrangementMap.padding
-                    + (Number(modelData.x) - arrangementMap.bounds.minX) * arrangementMap.mapScale
-                  readonly property real mappedY: arrangementMap.padding
-                    + (Number(modelData.y) - arrangementMap.bounds.minY) * arrangementMap.mapScale
 
-                  x: mappedX
-                  y: mappedY
+                  // Drag updates x/y directly, so cards are positioned
+                  // imperatively instead of via a binding.
                   width: Math.max(Style.space(58), root.logicalWidth(modelData) * arrangementMap.mapScale)
                   height: Math.max(Style.space(40), root.logicalHeight(modelData) * arrangementMap.mapScale)
+                  Component.onCompleted: {
+                    x = root.mapToMapX(root.layoutX(modelData))
+                    y = root.mapToMapY(root.layoutY(modelData))
+                  }
                   radius: Math.max(3, Style.cornerRadius / 2)
                   color: modelData.focused
                     ? Style.selectedFillFor(root.bar.foreground, Color.accent)
@@ -1183,10 +1379,42 @@ Panel {
                         + (displayCard.x - arrangementMap.padding) / arrangementMap.mapScale
                       var y = arrangementMap.bounds.minY
                         + (displayCard.y - arrangementMap.padding) / arrangementMap.mapScale
-                      root.placeDisplay(modelData, x, y, Style.space(16) / arrangementMap.mapScale)
+                      root.stageArrangement(modelData, x, y)
+                      displayCard.x = root.mapToMapX(root.layoutX(modelData))
+                      displayCard.y = root.mapToMapY(root.layoutY(modelData))
                     }
                   }
                 }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.spacing.xs
+              visible: root.arrangementDirty
+
+              Button {
+                text: "Apply"
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                fontSize: Style.font.body
+                horizontalPadding: Style.spacing.sm
+                verticalPadding: Style.spacing.controlPaddingY
+                bordered: true
+                width: parent.width * 0.6
+                onClicked: root.applyArrangement()
+              }
+
+              Button {
+                text: "Cancel"
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                fontSize: Style.font.body
+                horizontalPadding: Style.spacing.sm
+                verticalPadding: Style.spacing.controlPaddingY
+                bordered: true
+                width: parent.width * 0.4
+                onClicked: root.cancelArrangement()
               }
             }
           }
@@ -1253,6 +1481,31 @@ Panel {
       root.cursorActive = true
       root.focusSection = "scale"
       root.selectedIndex = pill.scaleIndex
+    }
+  }
+
+  component DisplayPill: Button {
+    id: pill
+    required property string displayName
+    required property int displayIndex
+
+    text: displayName
+    fontSize: Style.font.caption
+    foreground: root.bar.foreground
+    fontFamily: root.bar.fontFamily
+    horizontalPadding: Style.spacing.xs
+    verticalPadding: Style.spacing.controlPaddingY
+    bordered: true
+
+    active: root.targetMonitor === displayName
+    hasCursor: root.cursorActive && root.focusSection === "display" && root.selectedIndex === displayIndex
+
+    onClicked: root.targetMonitor = displayName
+    onHovered: function(isHovered) {
+      if (!isHovered || root.reflowingText) return
+      root.cursorActive = true
+      root.focusSection = "display"
+      root.selectedIndex = pill.displayIndex
     }
   }
 

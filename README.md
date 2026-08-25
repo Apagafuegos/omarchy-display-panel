@@ -6,15 +6,19 @@ A custom Omarchy bar widget for managing displays without leaving the shell.
 
 - Display brightness
 - Shell and GTK text size
-- Per-display scaling
-- Refresh-rate selection
-- Draggable virtual monitor arrangement
-- Edge snapping and overlap prevention
+- Per-display scaling and refresh-rate selection
+- A DISPLAY pill row to pick which monitor the per-monitor controls target, so
+  any screen can be configured from whichever display the panel is opened on
+- Draggable virtual monitor arrangement with automatic edge snapping —
+  displays always settle flush against a neighbor so the pointer can move
+  between them continuously
+- Arrangement edits are staged and applied only when you press **Apply**
+- Settings (scale, refresh rate, arrangement) are remembered across sessions
+  and restored on startup or when a display is connected
 - Display enable and disable controls
 
 The arrangement map uses each monitor's logical dimensions. Dragging a display
-updates its Hyprland position, while edge snapping keeps adjacent displays
-connected for seamless pointer movement.
+stages a new position; **Apply** commits it to Hyprland and saves it.
 
 ## Install
 
